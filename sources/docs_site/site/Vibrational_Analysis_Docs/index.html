@@ -110,10 +110,6 @@
               <ul class="nav flex-column">
               </ul>
             </li>
-            <li class="nav-item" data-bs-level="2"><a href="#recommended-validation-sequence" class="nav-link">Recommended validation sequence</a>
-              <ul class="nav flex-column">
-              </ul>
-            </li>
               </ul>
             </li>
         </ul>
@@ -373,7 +369,7 @@
 <td style="text-align: left;"><code>quantum_correction</code></td>
 <td style="text-align: left;">Boolean</td>
 <td style="text-align: left;"><code>True</code></td>
-<td style="text-align: left;">Applies the <strong>harmonic</strong> QCF exactly once.</td>
+<td style="text-align: left;">The <strong>harmonic</strong> QCF is contained in the dipole-current spectrum; no further factor is applied.</td>
 </tr>
 <tr>
 <td style="text-align: left;"><code>dqdt_savgol_window</code></td>
@@ -480,11 +476,11 @@
 </ul>
 <p>Hann, Hamming and Blackman-Harris lag windows have small negative spectral sidelobes and can in principle produce slightly negative values.</p>
 <h3 id="quantum-correction">Quantum Correction</h3>
-<p>A Quantum Correction Factor (QCF) reweights the classical spectrum. <strong>The correct factor depends on which quantity you are computing</strong>, and it is applied exactly once, to the raw spectrum.</p>
+<p>A Quantum Correction Factor (QCF) reweights the classical spectrum. <strong>The correct factor depends on which quantity you are computing</strong>, and it is applied at most once, to the raw spectrum.</p>
 <h4 id="ir-irpy-the-harmonic-qcf">IR (<code>IR.py</code>) — the harmonic QCF</h4>
 <p>For an IR spectrum from the classical dipole-current ACF:</p>
 <div class="arithmatex">\[ Q_{\text{harm}}(\omega) = \frac{\beta\hbar\omega}{1-e^{-\beta\hbar\omega}} = \frac{x}{1-e^{-x}}, \qquad x=\frac{\hbar\omega}{k_BT} \]</div>
-<p>It satisfies detailed balance, is exact when the observable is linear in harmonic coordinates, and grows only <strong>linearly</strong> in <span class="arithmatex">\(x\)</span>. Ramírez, López-Ciudad, Kumar &amp; Marx (<em>J. Chem. Phys.</em> <strong>121</strong>, 3973 (2004)) compare QCFs for classical correlation functions and find the harmonic form performs best across most of their test cases. Implemented as <code>x / -expm1(-x)</code> for numerical stability, with the exact limit <span class="arithmatex">\(Q\to 1\)</span> as <span class="arithmatex">\(x\to 0\)</span>.</p>
+<p>It satisfies detailed balance, is exact when the observable is linear in harmonic coordinates, and grows only <strong>linearly</strong> in <span class="arithmatex">\(x\)</span>. Ramírez, López-Ciudad, Kumar &amp; Marx (<em>J. Chem. Phys.</em> <strong>121</strong>, 3973 (2004)) compare QCFs for classical correlation functions and find the harmonic form performs best across most of their test cases. It is contained in the dipole-current spectrum, so <code>IR.py</code> applies no further factor.</p>
 <h4 id="vdos-vdospy-off-by-default">VDOS (<code>vdos.py</code>) — off by default</h4>
 <p>A density of states is a property of the vibrational modes, not of their thermal population, so the classical VACF spectrum <strong>already is</strong> the VDOS. <code>quantum_correction</code> therefore defaults to <code>False</code>.</p>
 <p>Setting it <code>True</code> applies the quantum/classical kinetic-energy ratio</p>
@@ -506,7 +502,7 @@
 <li><strong>Preprocessing</strong>: box-size inference, <code>nskip</code> / <code>nmeasure</code>, COM correction, PBC unwrapping.</li>
 <li><strong>Signal construction</strong>: <span class="arithmatex">\(\mathbf{v}_i(t)\)</span>, or <span class="arithmatex">\(\mathbf{J}(t)=\sum_i q_i\mathbf{v}_i(t)\)</span> for IR (with charge-neutrality validation).</li>
 <li><strong>Spectral estimation</strong>: <code>acf</code> (biased vector ACF + decaying lag window + <span class="arithmatex">\(2\mathrm{Re}[\cdot]-C(0)w(0)\)</span>) or <code>welch</code>.</li>
-<li><strong>Weighting</strong>: explicit mass weighting (VDOS); quantum correction applied once, if enabled.</li>
+<li><strong>Weighting</strong>: explicit mass weighting (VDOS); quantum correction applied once, if enabled (VDOS).</li>
 <li><strong>Validation</strong>: velocity sum rule / <span class="arithmatex">\(T_{\text{eff}}\)</span> (VDOS), statistical uncertainty (IR).</li>
 <li><strong>Output</strong>: raw data with full metadata (<code>.txt</code>) and a display-filtered plot (<code>.png</code>).</li>
 </ol>
@@ -551,15 +547,7 @@ C 11.2212 3.17918 8.8797
 C 12.7296 2.80591 8.81307
 C 10.8122 4.47872 0.365524
 H 11.6504 4.87653 1.00421
-</code></pre>
-<hr />
-<h2 id="recommended-validation-sequence">Recommended validation sequence</h2>
-<ol>
-<li>Run <code>vdos.py</code> and check the reported <span class="arithmatex">\(T_{\text{eff}}\)</span> against your thermostat temperature. Set <code>temperature</code> to the true value — it feeds the QCF.</li>
-<li>Run each script twice, once with <code>spectral_estimator = acf</code> and once with <code>welch</code>. Peak positions should agree to within the reported resolution, and integrated band intensities to within the reported statistical error.</li>
-<li>Confirm the printed total charge is zero within <code>charge_tolerance</code> before trusting any IR intensity.</li>
-<li>Check that <code>plot_max_wavenumber</code> is below the reported Nyquist limit and that no velocity-attenuation warning is printed.</li>
-</ol></div>
+</code></pre></div>
             </div>
         </div>
 

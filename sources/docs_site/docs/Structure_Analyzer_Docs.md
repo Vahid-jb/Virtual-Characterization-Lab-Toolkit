@@ -4,7 +4,7 @@
 The **Structure Analyzer** module provides a comprehensive workflow for identifying atomic structures and extracting precise lattice parameters from simulation data. The process is divided into two sequential stages:
 
 *   **Crystallographic Identification**: Classifies atoms into structural phases (FCC, BCC, HCP, etc.) and separates them into distinct files.
-*   **Lattice Parameter Estimation**: Analyzes a specific phase to determine its lattice constants ($a, b, c$) and angles ($\alpha, \beta, \gamma$) using up to three statistical methods.
+*   **Lattice Parameter Estimation**: Analyzes a specific phase to determine its lattice constants ($a, b, c$) and angles ($\alpha, \beta, \gamma$) using up to four statistical methods.
 
 ---
 
@@ -82,7 +82,7 @@ The GUI deletes `ptm_phases.json` before each run, so the view always shows the 
 ## Part II: Lattice Parameter Estimation
 
 ### Physics and Methodology
-Once a specific phase has been isolated, this module determines its unit cell parameters. To ensure accuracy across different sample types (bulk, datasets with defects, finite clusters), the module employs **three distinct statistical methods** and reports results from all applicable ones.
+Once a specific phase has been isolated, this module determines its unit cell parameters. To ensure accuracy across different sample types (bulk, datasets with defects, finite clusters), the module employs **four distinct statistical methods** and reports results from all applicable ones.
 
 #### Method 1: Nearest-Neighbour Distance from the RDF
 A robust baseline, effective for finite clusters and non-periodic inputs.
@@ -162,6 +162,9 @@ first several coordination shells.
 
     $$ f(r) = A \cdot \exp\left( - \frac{1}{2} \left( \frac{r - \mu}{\sigma} \right)^2 \right) + BG $$
 
+#### Method 4: Full-Profile Refinement of the Pair-Distance Histogram
+Fits all neighbour shells up to about $2\,d_{nn}$ to the pair-distance histogram; this also resolves HCP cells with non-ideal $c/a$.
+
 ### Honesty of the reported result
 The module refuses to report a structure it cannot support:
 
@@ -176,9 +179,10 @@ The module refuses to report a structure it cannot support:
     in an RDF. **PTM (Part I) is the authority for that distinction**, which is why the
     two-stage workflow exists.
 *   For an HCP structure, the output field `c_source`
-    indicates whether the axial lattice parameter \(c\) was measured from a
-    resolved coordination shell (`c_axis_shell`) or assigned using the ideal HCP
-    ratio (`assumed_ideal`):
+    indicates whether the axial lattice parameter \(c\) was measured by the profile
+    fit (`rdf_profile_fit`), from the first coordination shell (`first_shell_geometry`)
+    or from a resolved coordination shell (`c_axis_shell`), or assigned using the ideal
+    HCP ratio (`assumed_ideal`):
 
     $$
     \frac{c}{a}=\sqrt{\frac{8}{3}}.
@@ -186,7 +190,7 @@ The module refuses to report a structure it cannot support:
 
     The \(c\)-axis shell can be difficult to resolve because it contains only two
     neighbors and may overlap with nearby coordination shells. Therefore, treat
-    the reported HCP \(c/a\) value as assumed unless `c_source = c_axis_shell`.
+    the reported HCP \(c/a\) value as assumed when `c_source = assumed_ideal`.
     For strongly non-ideal HCP structures, in-plane and out-of-plane neighbor
     distances can overlap. In such cases, the reported \(a\) and \(c/a\) values
     should be interpreted cautiously.

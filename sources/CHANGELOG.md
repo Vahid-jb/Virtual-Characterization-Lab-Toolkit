@@ -1,7 +1,10 @@
 # Changelog
 
-## v0.0.1 (2026-09-16)
+## v0.0.1 (2026-11-30)
 
+- rebuild mkdocs site on every pyinstaller build (5fec134)
+- added vahids changes for revision (7dbf20c)
+- require release_token in the mirror workflow (310dda9)
 - restore crlf and comments in xrd kinematical after upload (04a8247)
 - Update XRD/XRD-Kinematical.py (5bebb47)
 - restore project fixes lost in the xrd and saed uploads (a562be5)

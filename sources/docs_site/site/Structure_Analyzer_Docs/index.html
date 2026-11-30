@@ -118,7 +118,7 @@
 <p>The <strong>Structure Analyzer</strong> module provides a comprehensive workflow for identifying atomic structures and extracting precise lattice parameters from simulation data. The process is divided into two sequential stages:</p>
 <ul>
 <li><strong>Crystallographic Identification</strong>: Classifies atoms into structural phases (FCC, BCC, HCP, etc.) and separates them into distinct files.</li>
-<li><strong>Lattice Parameter Estimation</strong>: Analyzes a specific phase to determine its lattice constants (<span class="arithmatex">\(a, b, c\)</span>) and angles (<span class="arithmatex">\(\alpha, \beta, \gamma\)</span>) using up to three statistical methods.</li>
+<li><strong>Lattice Parameter Estimation</strong>: Analyzes a specific phase to determine its lattice constants (<span class="arithmatex">\(a, b, c\)</span>) and angles (<span class="arithmatex">\(\alpha, \beta, \gamma\)</span>) using up to four statistical methods.</li>
 </ul>
 <hr />
 <h2 id="part-i-crystallographic-identification">Part I: Crystallographic Identification</h2>
@@ -269,7 +269,7 @@ Following PTM, the module applies a <a href="https://arxiv.org/abs/1806.01664">g
 <hr />
 <h2 id="part-ii-lattice-parameter-estimation">Part II: Lattice Parameter Estimation</h2>
 <h3 id="physics-and-methodology_1">Physics and Methodology</h3>
-<p>Once a specific phase has been isolated, this module determines its unit cell parameters. To ensure accuracy across different sample types (bulk, datasets with defects, finite clusters), the module employs <strong>three distinct statistical methods</strong> and reports results from all applicable ones.</p>
+<p>Once a specific phase has been isolated, this module determines its unit cell parameters. To ensure accuracy across different sample types (bulk, datasets with defects, finite clusters), the module employs <strong>four distinct statistical methods</strong> and reports results from all applicable ones.</p>
 <h4 id="method-1-nearest-neighbour-distance-from-the-rdf">Method 1: Nearest-Neighbour Distance from the RDF</h4>
 <p>A robust baseline, effective for finite clusters and non-periodic inputs.</p>
 <ol>
@@ -414,6 +414,8 @@ first several coordination shells.</p>
 <div class="arithmatex">\[ f(r) = A \cdot \exp\left( - \frac{1}{2} \left( \frac{r - \mu}{\sigma} \right)^2 \right) + BG \]</div>
 </li>
 </ol>
+<h4 id="method-4-full-profile-refinement-of-the-pair-distance-histogram">Method 4: Full-Profile Refinement of the Pair-Distance Histogram</h4>
+<p>Fits all neighbour shells up to about <span class="arithmatex">\(2\,d_{nn}\)</span> to the pair-distance histogram; this also resolves HCP cells with non-ideal <span class="arithmatex">\(c/a\)</span>.</p>
 <h3 id="honesty-of-the-reported-result">Honesty of the reported result</h3>
 <p>The module refuses to report a structure it cannot support:</p>
 <ul>
@@ -429,15 +431,16 @@ first several coordination shells.</p>
     two-stage workflow exists.</li>
 <li>
 <p>For an HCP structure, the output field <code>c_source</code>
-    indicates whether the axial lattice parameter <span class="arithmatex">\(c\)</span> was measured from a
-    resolved coordination shell (<code>c_axis_shell</code>) or assigned using the ideal HCP
-    ratio (<code>assumed_ideal</code>):</p>
+    indicates whether the axial lattice parameter <span class="arithmatex">\(c\)</span> was measured by the profile
+    fit (<code>rdf_profile_fit</code>), from the first coordination shell (<code>first_shell_geometry</code>)
+    or from a resolved coordination shell (<code>c_axis_shell</code>), or assigned using the ideal
+    HCP ratio (<code>assumed_ideal</code>):</p>
 <div class="arithmatex">\[
 \frac{c}{a}=\sqrt{\frac{8}{3}}.
 \]</div>
 <p>The <span class="arithmatex">\(c\)</span>-axis shell can be difficult to resolve because it contains only two
 neighbors and may overlap with nearby coordination shells. Therefore, treat
-the reported HCP <span class="arithmatex">\(c/a\)</span> value as assumed unless <code>c_source = c_axis_shell</code>.
+the reported HCP <span class="arithmatex">\(c/a\)</span> value as assumed when <code>c_source = assumed_ideal</code>.
 For strongly non-ideal HCP structures, in-plane and out-of-plane neighbor
 distances can overlap. In such cases, the reported <span class="arithmatex">\(a\)</span> and <span class="arithmatex">\(c/a\)</span> values
 should be interpreted cautiously.</p>

@@ -36,6 +36,28 @@ def strip_host_runtime_libs(analysis):
     ]
 
 
+def build_docs():
+    """Rebuild docs_site/site from the current Markdown before bundling.
+
+    The GUI serves the prebuilt HTML in docs_site/site, so a committed copy
+    that lags behind docs_site/docs would ship stale documentation. Building
+    here covers every route into a bundle (both CI jobs and local
+    pyinstaller runs). --clean drops pages whose source was removed; --strict
+    turns broken links and nav entries into a failed build instead of a
+    silently broken page. Uses the interpreter running PyInstaller, so under
+    Wine this is the Windows Python, which has mkdocs from requirements.txt.
+    """
+    import subprocess
+    config = os.path.join(SPECPATH, 'docs_site', 'mkdocs.yml')
+    subprocess.run(
+        [sys.executable, '-m', 'mkdocs', 'build', '--clean', '--strict',
+         '--config-file', config],
+        check=True,
+    )
+
+
+build_docs()
+
 datas = [
     ('docs_site/site', 'docs_site/site'),
     # QSS icon assets (checkbox tick, combo and spin arrows). The destination

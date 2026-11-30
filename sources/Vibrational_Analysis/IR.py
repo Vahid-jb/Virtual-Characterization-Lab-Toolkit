@@ -841,14 +841,21 @@ def run_ir_calculation(input_file_path):
     wavenumber = freq / C_CM_S
     intensity = intensity_full
 
+    # The absorption coefficient is alpha(w)n(w) = (4 pi^2 w / 3 hbar c V)(1 - exp(-x)) I_qm(w),
+    # x = hbar w / k_B T. With the harmonic quantum correction I_qm = x/(1 - exp(-x)) I_cl this
+    # becomes (4 pi^2 / 3 k_B T c V) w^2 I_cl(w), i.e. the classical dipole-current spectrum,
+    # which is also the classical linear-response absorption (Ramirez et al., J. Chem. Phys.
+    # 121, 3973 (2004)). The dipole-current PSD is therefore returned without a further factor;
+    # multiplying it by x/(1 - exp(-x)) would apply the correction twice.
     if quantum_correction:
-        print("\nApplying the harmonic quantum correction factor x/(1-exp(-x)) once...")
-        intensity = intensity * qcf_harmonic(wavenumber, temperature)
-        spectrum_kind = ("quantum corrected IR (dipole-current PSD x harmonic QCF "
-                         "x/(1-exp(-x)))")
+        print("\nHarmonic quantum correction: the dipole-current spectrum w^2 I_cl(w) already is")
+        print("  the absorption alpha(w)n(w) with the harmonic correction factor; no further")
+        print("  factor is applied.")
+        spectrum_kind = ("IR absorption alpha(w)n(w) with the harmonic quantum correction "
+                         "(= dipole-current PSD)")
     else:
-        print("\nNo quantum correction applied (classical dipole-current spectrum).")
-        spectrum_kind = "raw classical IR (dipole-current PSD, no quantum correction)"
+        print("\nClassical linear-response absorption (dipole-current PSD).")
+        spectrum_kind = "IR absorption alpha(w)n(w), classical (= dipole-current PSD)"
 
     if np.max(intensity) <= 1e-12:
         print("ERROR: All intensity values are zero or near-zero. Check charges and J(t).")
@@ -861,9 +868,11 @@ def run_ir_calculation(input_file_path):
     if spectral_estimator == "welch":
         nu_dof = 2.0 * est_meta["segments"] * 3.0
     else:
-
-        eff_lags = max(float(np.sum(w_lag)), 1.0)
-        nu_dof = 2.0 * (n_selected / eff_lags) * 3.0
+        # equivalent degrees of freedom of a lag-window (Blackman-Tukey) estimate,
+        # nu = 2N / sum_{|k|<N} w(k)^2 (Priestley, Spectral Analysis and Time Series, 1981),
+        # for each of the three components of the dipole current
+        sum_w2 = max(float(w_lag[0] ** 2 + 2.0 * np.sum(w_lag[1:] ** 2)), 1.0)
+        nu_dof = 2.0 * (n_selected / sum_w2) * 3.0
     rel_err = math.sqrt(2.0 / nu_dof) if nu_dof > 0 else float('nan')
     print(f"\n--- Statistical uncertainty ---")
     print(f"  trajectory length            : {trajectory_length_ps:.3f} ps")
@@ -916,7 +925,7 @@ def run_ir_calculation(input_file_path):
         f"(FWHM of the spectral window)",
         f"Nyquist limit           : {nyq_cm:.1f} cm-1",
         f"quantum correction      : {quantum_correction}"
-        + (f" (harmonic QCF x/(1-exp(-x)), applied once, T={temperature} K)"
+        + (" (harmonic; contained in the dipole-current spectrum, no further factor)"
            if quantum_correction else ""),
         f"temperature             : {temperature} K",
         f"COM correction          : {com_correction}",

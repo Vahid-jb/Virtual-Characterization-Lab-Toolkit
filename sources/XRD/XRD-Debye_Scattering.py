@@ -159,18 +159,33 @@ def two_theta_to_q(two_theta_deg, wavelength):
     return 4.0 * np.pi * np.sin(np.radians(np.asarray(two_theta_deg, float) / 2.0)) / wavelength
 
 
-def max_pair_distance(coords, tree=None, chunk=4096):
+def max_pair_distance(coords, tree=None, chunk=None, max_block_elements=4_000_000):
+    """Exact largest interatomic distance (the diameter of the point set).
+
+    The farthest pair always lies on the convex hull, so only the hull vertices are
+    compared (O(N log N) for the hull, then O(H^2) with H << N). The blocks are sized
+    by max_block_elements, so memory stays bounded for any N: a fixed block of 4096
+    rows needs 4096 x N x 3 doubles, i.e. ~8 GB for N = 85,750 atoms.
+    """
     coords = np.asarray(coords, dtype=np.float64)
     n = coords.shape[0]
     if n < 2:
         return 0.0
-    best = 0.0
-    for start in range(0, n, chunk):
-        block = coords[start:start + chunk]
-        d = np.sqrt(np.maximum(
-            ((block[:, None, :] - coords[None, :, :]) ** 2).sum(axis=2), 0.0))
-        best = max(best, float(d.max()))
-    return best
+    pts = coords
+    if n > 64:
+        try:
+            from scipy.spatial import ConvexHull
+            pts = coords[ConvexHull(coords).vertices]
+        except Exception:          # planar or linear sets: fall back to all atoms
+            pts = coords
+    m = pts.shape[0]
+    step = int(chunk) if chunk else max(1, int(max_block_elements // max(3 * m, 1)))
+    best2 = 0.0
+    for start in range(0, m, step):
+        block = pts[start:start + step]
+        d2 = ((block[:, None, :] - pts[None, :, :]) ** 2).sum(axis=2)
+        best2 = max(best2, float(d2.max()))
+    return float(np.sqrt(best2))
 
 
 def centroid_radius_bound(coords):
@@ -484,7 +499,11 @@ class DebyeCalculator:
         pair_rsum = np.zeros((nsp * nsp, n_bins), dtype=np.float64)
 
         cutoff = n_bins * dr
-        complete = cutoff >= centroid_radius_bound(coords) - 1e-9
+        # Every pair is inside the cutoff when the cutoff reaches the exact diameter of
+        # the configuration. The centroid bound (twice the largest centroid distance)
+        # can exceed the diameter, which used to send compact clusters to the
+        # neighbour-list branch with ~N neighbours per atom (memory blow-up).
+        complete = cutoff >= max_pair_distance(coords) - 1e-9
         pair_workload_preflight(N, params, "binned pair", verbose=self.verbose)
         block_budget = int(float(params.get('max_distance_block_elements', 4e6)))
         n_pairs_total = 0

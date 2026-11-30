@@ -74,6 +74,10 @@ class AnalysisParameters:
         self.ls_k_neighbors = 6
         self.ls_use_periodic = None
 
+        # Full-profile refinement of the cell against the measured pair-distance
+        # histogram (Method 4). Also supplies a and c for HCP in Methods 1-3.
+        self.use_profile_fit = True
+
 
     KEY_ALIASES = {
         'neighbour_k': 'neighbor_k',
@@ -661,6 +665,8 @@ def extract_lattice_by_vector_statistics_improved(
         result['c_over_a'] = float(result['c'] / result['a'])
         result['volume'] = float(result['a'] ** 2 * result['c'] *
                                  math.sin(math.radians(120.0)))
+        if getattr(params, 'use_profile_fit', True):
+            _apply_hcp_profile(result, rdf_diag, d1, verbose=verbose, positions=positions)
     else:
         result.update({
             'a': float(a), 'b': float(b), 'c': float(c),
@@ -805,6 +811,9 @@ NN_TO_CONVENTIONAL_A = {
 }
 
 HCP_IDEAL_C_OVER_A = np.sqrt(8.0 / 3.0)
+# Total angle deviation (deg) within which conventional-cell candidates count as
+# equally orthogonal; the shortest of them is then chosen.
+CONVENTIONAL_ANGLE_TOL = 1.5
 
 
 def expected_distances_for_structure(a, structure):
@@ -972,7 +981,7 @@ def conventional_from_primitive(vectors, structure):
     cands.sort(key=lambda v: float(np.dot(v, v)))
     cands = cands[:40]
 
-    best = None
+    found = []
     for i in range(len(cands)):
         for j in range(i + 1, len(cands)):
             for k in range(j + 1, len(cands)):
@@ -983,13 +992,19 @@ def conventional_from_primitive(vectors, structure):
                 angles = _cell_angles(C[0], C[1], C[2])
                 ang_score = sum(abs(x - 90.0) for x in angles)
                 len_score = float(np.sum([np.dot(v, v) for v in C]))
-                rank = (round(ang_score, 6), round(len_score, 6))
-                if best is None or rank < best[0]:
-                    best = (rank, C, angles)
-    if best is None:
+                found.append((ang_score, len_score, C, angles))
+    if not found:
         return None
 
-    _rank, C, angles = best
+    # Several cells of the conventional volume can be (nearly) orthogonal, e.g.
+    # (a, a, a) and (a/sqrt2, a, a*sqrt2) for FCC. Thermal noise decides between
+    # them if the angle deviation alone is ranked, so every candidate within
+    # CONVENTIONAL_ANGLE_TOL of the most orthogonal one is admitted and the
+    # shortest of those (the cubic cell) is taken.
+    best_ang = min(f[0] for f in found)
+    admitted = [f for f in found if f[0] <= best_ang + CONVENTIONAL_ANGLE_TOL]
+    admitted.sort(key=lambda f: (round(f[1], 6), round(f[0], 6)))
+    _ang, _len, C, angles = admitted[0]
     if np.linalg.det(C) < 0:
         C = np.array([C[0], C[2], C[1]])
         angles = _cell_angles(C[0], C[1], C[2])
@@ -1127,9 +1142,404 @@ def hcp_c_from_shells(a, shells, rel_tol=0.03):
     return float(HCP_IDEAL_C_OVER_A * a), 'assumed_ideal'
 
 
+# ---------------------------------------------------------------------------
+# Method 4: full-profile refinement of the pair-distance histogram
+# ---------------------------------------------------------------------------
+_PROFILE_CUBIC_BASIS = {
+    'SC': [[0.0, 0.0, 0.0]],
+    'BCC': [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]],
+    'FCC': [[0.0, 0.0, 0.0], [0.0, 0.5, 0.5], [0.5, 0.0, 0.5], [0.5, 0.5, 0.0]],
+}
+PROFILE_STRUCTURES = ('SC', 'BCC', 'FCC', 'HCP')
+_PROFILE_GAMMA_STARTS = (1.56, 1.60, 1.633, 1.67, 1.75, 1.86)
+# Neighbours within 1.2 d_nn in the ideal structure (BCC: first + second shell).
+_PROFILE_FIRST_SHELL = {'SC': 6, 'BCC': 14, 'FCC': 12, 'HCP': 12}
+# Atoms whose first shell is complete that are needed for a profile fit.
+PROFILE_MIN_COMPLETE_CENTRES = 50
+
+
+def complete_shell_histogram(positions, structure, cell=None, d_nn=None,
+                             sample_size=5000, bin_width=0.01, random_seed=0):
+    """Pair-distance histogram around atoms whose first coordination shell is
+    complete (at most one neighbour missing within 1.2 d_nn).
+
+    Atoms at phase boundaries, free surfaces or in thin regions (e.g. the two
+    planes of a stacking fault, which PTM labels HCP) lack neighbours and would
+    distort the shell amplitudes; they are excluded as centres (they still count
+    as neighbours). Returns (diag, info); diag is None when fewer than
+    PROFILE_MIN_COMPLETE_CENTRES centres qualify.
+    """
+    st = (structure or '').upper()
+    expected = _PROFILE_FIRST_SHELL.get(st)
+    positions = np.asarray(positions, dtype=float)
+    N = len(positions)
+    info = {'n_sampled': 0, 'n_complete': 0, 'first_shell_completeness': 0.0}
+    if expected is None or N < 20:
+        return None, info
+    periodic = _is_valid_cell(cell)
+    nbr, _n_img = _periodic_images(positions, cell) if periodic else (positions, 1)
+    tree = cKDTree(nbr)
+    rng = np.random.RandomState(int(random_seed))
+    if d_nn is None or d_nn <= 0:
+        probe = positions[rng.choice(N, min(400, N), replace=False)]
+        dd, _ = tree.query(probe, k=2)
+        d_nn = float(np.median(dd[:, 1]))
+    idx = rng.choice(N, min(int(sample_size), N), replace=False)
+    n1 = np.asarray(tree.query_ball_point(positions[idx], 1.2 * d_nn,
+                                          return_length=True)) - 1
+    centres = idx[n1 >= expected - 1]
+    info = {'n_sampled': int(len(idx)), 'n_complete': int(len(centres)),
+            'first_shell_completeness': float(np.mean(np.minimum(n1, expected)) / expected)}
+    if len(centres) < PROFILE_MIN_COMPLETE_CENTRES:
+        return None, info
+    rmax = 2.25 * d_nn
+    nb = int(np.ceil(rmax / bin_width))
+    edges = np.linspace(0.0, rmax, nb + 1)
+    hist = np.zeros(nb, dtype=np.float64)
+    for start in range(0, len(centres), 512):
+        chunk = positions[centres[start:start + 512]]
+        for q, lst in zip(chunk, tree.query_ball_point(chunk, rmax)):
+            r = np.linalg.norm(nbr[lst] - q, axis=1)
+            r = r[r > 1e-9]
+            if r.size:
+                hist += np.histogram(r, bins=edges)[0]
+    diag = {'r': 0.5 * (edges[1:] + edges[:-1]), 'counts': hist,
+            'n_centers': int(len(centres)), 'rmax': float(rmax), 'periodic': bool(periodic)}
+    return diag, info
+
+
+def _profile_neighbour_terms(structure, reach=4):
+    """Neighbours of one atom of the ideal structure, in reduced units.
+
+    Cubic: array u with d = a*u.  HCP: arrays (P, Z) with
+    d = sqrt(a^2 P + c^2 Z^2), so that a and c/a can be varied independently.
+    """
+    st = structure.upper()
+    rng_ = np.arange(-reach, reach + 1)
+    g = np.array(np.meshgrid(rng_, rng_, rng_, indexing='ij')).reshape(3, -1).T.astype(float)
+    if st == 'HCP':
+        basis = np.array([[1.0 / 3.0, 2.0 / 3.0, 0.25], [2.0 / 3.0, 1.0 / 3.0, 0.75]])
+        f = (g[:, None, :] + basis[None, :, :]).reshape(-1, 3) - basis[0]
+        x = f[:, 0] - 0.5 * f[:, 1]
+        y = (np.sqrt(3.0) / 2.0) * f[:, 1]
+        P = x * x + y * y
+        Z = f[:, 2]
+        keep = (P + Z * Z) > 1e-12
+        return P[keep], Z[keep]
+    basis = np.array(_PROFILE_CUBIC_BASIS[st], dtype=float)
+    f = (g[:, None, :] + basis[None, :, :]).reshape(-1, 3) - basis[0]
+    u = np.linalg.norm(f, axis=1)
+    return u[u > 1e-9]
+
+
+# Profile fit and first-shell geometry must agree this well for the profile fit to be
+# used for HCP (relative difference in c and in a).
+HCP_CHECK_TOL_C = 0.005
+HCP_CHECK_TOL_A = 0.003
+
+
+def _basal_plane_ac(V):
+    """Per-atom a and c from twelve first-shell vectors V (n, 12, 3).
+
+    The basal plane is the plane through the atom that contains exactly six of the
+    twelve neighbours (|cos| < 0.2 to its normal) while the other six make
+    |cos| between 0.6 and 0.95 with the normal. a = mean in-plane distance,
+    c = 2 x mean out-of-plane component. NaN where no such plane exists."""
+    import itertools
+    n_at = V.shape[0]
+    pairs = np.array(list(itertools.combinations(range(12), 2)))
+    U = np.cross(V[:, pairs[:, 0]], V[:, pairs[:, 1]])
+    norm = np.linalg.norm(U, axis=-1, keepdims=True)
+    U = U / np.where(norm > 0, norm, 1.0)
+    Vn = V / np.linalg.norm(V, axis=-1, keepdims=True)
+    cosz = np.abs(np.einsum('npk,njk->npj', U, Vn))
+    inpl = cosz < 0.2
+    outp = (cosz > 0.6) & (cosz < 0.95)
+    good = (inpl.sum(-1) == 6) & (outp.sum(-1) == 6)
+    a = np.full(n_at, np.nan)
+    c = np.full(n_at, np.nan)
+    has = good.any(axis=1)
+    if not has.any():
+        return a, c
+    rows = np.arange(n_at)
+    pidx = np.argmax(good, axis=1)
+    nrm = U[rows, pidx]
+    m_in = inpl[rows, pidx]
+    dist = np.linalg.norm(V, axis=-1)
+    z = np.abs(np.einsum('njk,nk->nj', V, nrm))
+    a[has] = (np.where(m_in, dist, 0.0).sum(axis=1) / 6.0)[has]
+    c[has] = (2.0 * np.where(~m_in, z, 0.0).sum(axis=1) / 6.0)[has]
+    return a, c
+
+
+def hcp_first_shell_geometry(positions, cell=None, d_nn=None, sample_size=5000,
+                             random_seed=0):
+    """HCP a and c from the first coordination shell alone.
+
+    Uses atoms with exactly twelve neighbours within 1.2 d_nn; for each, the basal
+    plane is found from the neighbour directions (_basal_plane_ac). No shell beyond
+    the first is needed, so the result is defined also for thin HCP regions such as
+    stacking faults, where an hcp lattice does not extend beyond the first shell.
+    Returns a dict (a, c, standard errors, spreads, number of atoms) or None."""
+    positions = np.asarray(positions, dtype=float)
+    N = len(positions)
+    if N < 20:
+        return None
+    periodic = _is_valid_cell(cell)
+    nbr, _n_img = _periodic_images(positions, cell) if periodic else (positions, 1)
+    tree = cKDTree(nbr)
+    rng = np.random.RandomState(int(random_seed))
+    if d_nn is None or d_nn <= 0:
+        probe = positions[rng.choice(N, min(400, N), replace=False)]
+        dd, _ = tree.query(probe, k=2)
+        d_nn = float(np.median(dd[:, 1]))
+    idx = rng.choice(N, min(int(sample_size), N), replace=False)
+    dist, nb = tree.query(positions[idx], k=14)
+    dist, nb = dist[:, 1:], nb[:, 1:]
+    ok = (dist[:, 11] < 1.2 * d_nn) & (dist[:, 12] > 1.2 * d_nn)
+    if ok.sum() < PROFILE_MIN_COMPLETE_CENTRES:
+        return None
+    V = nbr[nb[ok, :12]] - positions[idx[ok]][:, None, :]
+    a_i, c_i = _basal_plane_ac(V)
+    good = ~np.isnan(a_i)
+    n_good = int(good.sum())
+    if n_good < PROFILE_MIN_COMPLETE_CENTRES:
+        return None
+    a_i, c_i = a_i[good], c_i[good]
+    return {'a': float(a_i.mean()), 'c': float(c_i.mean()),
+            'a_err': float(a_i.std() / np.sqrt(n_good)),
+            'c_err': float(c_i.std() / np.sqrt(n_good)),
+            'a_spread': float(a_i.std()), 'c_spread': float(c_i.std()),
+            'n_atoms': n_good}
+
+
+def measure_hcp_cell(positions, cell=None, d_nn=None, verbose=False, random_seed=0):
+    """HCP a and c from the profile fit, checked against the first-shell geometry.
+
+    The profile fit assumes an hcp lattice out to ~2 d_nn. Where the HCP regions are
+    thin (stacking faults or thin lamellae in an FCC matrix) that assumption fails
+    and the fit is biased; the first-shell geometry is then the meaningful
+    measurement. Returns a dict with a, c, c_source and diagnostics, or None."""
+    diag, info = complete_shell_histogram(positions, 'HCP', cell=cell, d_nn=d_nn,
+                                          random_seed=random_seed)
+    prof = refine_cell_from_rdf_profile(diag, 'HCP', d_nn) if diag is not None else None
+    if prof is not None and prof.get('at_bound'):
+        prof = None
+    geo = hcp_first_shell_geometry(positions, cell=cell, d_nn=d_nn, random_seed=random_seed)
+    out = {'first_shell_completeness': info['first_shell_completeness'],
+           'complete_shell_centres': info['n_complete']}
+    if geo:
+        out.update({'a_first_shell_geometry': geo['a'], 'c_first_shell_geometry': geo['c'],
+                    'first_shell_atoms': geo['n_atoms']})
+    if prof:
+        out.update({'a_profile_fit': prof['a'], 'c_profile_fit': prof['c'],
+                    'profile_reduced_chi2': prof['profile_reduced_chi2']})
+    if prof and geo:
+        dc = abs(prof['c'] - geo['c']) / geo['c']
+        da = abs(prof['a'] - geo['a']) / geo['a']
+        if dc <= HCP_CHECK_TOL_C and da <= HCP_CHECK_TOL_A:
+            out.update({'a': prof['a'], 'c': prof['c'], 'a_err': prof['a_err'],
+                        'c_err': prof['c_err'], 'c_source': 'rdf_profile_fit',
+                        'first_shell_check': 'agrees (c within {:.2f} %)'.format(100 * dc)})
+        else:
+            out.update({'a': geo['a'], 'c': geo['c'], 'a_err': geo['a_err'],
+                        'c_err': geo['c_err'], 'c_source': 'first_shell_geometry',
+                        'first_shell_check': 'disagrees (c {:+.2f} %)'.format(
+                            100 * (prof['c'] - geo['c']) / geo['c']),
+                        'note': ('HCP regions too thin for an hcp lattice beyond the first '
+                                 'shell; a and c from the first-shell geometry (profile fit '
+                                 'gave c = {:.4f} A)').format(prof['c'])})
+    elif prof:
+        out.update({'a': prof['a'], 'c': prof['c'], 'a_err': prof['a_err'],
+                    'c_err': prof['c_err'], 'c_source': 'rdf_profile_fit',
+                    'first_shell_check': 'not available'})
+    elif geo:
+        out.update({'a': geo['a'], 'c': geo['c'], 'a_err': geo['a_err'],
+                    'c_err': geo['c_err'], 'c_source': 'first_shell_geometry',
+                    'first_shell_check': 'profile fit not available'})
+    else:
+        return None
+    if verbose:
+        print("  HCP cell: a = {:.4f} A, c = {:.4f} A (c/a = {:.4f}) from {}; first-shell "
+              "check: {}".format(out['a'], out['c'], out['c'] / out['a'], out['c_source'],
+                                 out['first_shell_check']))
+    return out
+
+
+def refine_cell_from_rdf_profile(rdf_diag, structure, d_nn, r_hi_factor=2.08,
+                                 verbose=False):
+    """Refine the conventional cell by least-squares fitting of the measured
+    pair-distance histogram (compute_rdf_shells diagnostics) with the neighbour
+    shells of the ideal structure, each broadened by a Gaussian whose width grows
+    linearly with distance, and a slowly decaying amplitude for incomplete
+    neighbourhoods (phase subsets, clusters).
+
+    Unlike the shell-picking rules, every shell up to ~2 d_nn contributes with its
+    multiplicity, so split shells (HCP with non-ideal c/a) and weak shells (the
+    two-atom c-axis shell) are handled. Returns a dict with a (and c, c/a for HCP),
+    standard errors and the reduced chi^2, or None if the fit is not possible.
+    """
+    st = (structure or '').upper()
+    if st not in PROFILE_STRUCTURES or not rdf_diag or d_nn is None or d_nn <= 0:
+        return None
+    try:
+        from scipy.optimize import least_squares
+    except ImportError:
+        return None
+    r = np.asarray(rdf_diag.get('r', []), dtype=float)
+    y = np.asarray(rdf_diag.get('counts', []), dtype=float)
+    if r.size < 50 or y.size != r.size:
+        return None
+    dr = float(r[1] - r[0])
+    lo = 0.80 * d_nn
+    hi = min(float(r[-1]) - 0.05 * d_nn, r_hi_factor * d_nn)
+    m = (r >= lo) & (r <= hi)
+    if m.sum() < 20 or y[m].sum() <= 0:
+        return None
+    rr, yy = r[m], y[m]
+    n_centers = rdf_diag.get('n_centers') or max(1.0, yy.sum() / 30.0)
+    A0 = float(n_centers)
+    hcp = (st == 'HCP')
+    if hcp:
+        P, Z = _profile_neighbour_terms('HCP')
+    else:
+        U = _profile_neighbour_terms(st)
+
+    def model(p):
+        if hcp:
+            a, gam, A, s0, s1, kap = p
+            d = a * np.sqrt(P + (gam * gam) * Z * Z)
+        else:
+            a, A, s0, s1, kap = p
+            d = a * U
+        d = d[d < hi + 0.6 * d_nn]
+        sig = s0 + s1 * np.maximum(d - d_nn, 0.0) / d_nn
+        z = (rr[:, None] - d[None, :]) / sig[None, :]
+        prof = (dr / (np.sqrt(2.0 * np.pi) * sig))[None, :] * np.exp(-0.5 * z * z)
+        att = np.clip(1.0 - kap * (rr - d_nn), 0.0, None)
+        return A * att * prof.sum(axis=1)
+
+    def resid(p):
+        mod = model(p)
+        return (yy - mod) / np.sqrt(np.maximum(mod, 0.0) + 1.0)
+
+    a0 = d_nn * NN_TO_CONVENTIONAL_A.get(st, 1.0) if st != 'HCP' else d_nn
+    s_init = 0.04 * d_nn
+    best = None
+    for g0 in (_PROFILE_GAMMA_STARTS if hcp else (None,)):
+        if hcp:
+            p0 = [a0, g0, A0, s_init, 0.2, 0.0]
+            lb = [0.90 * a0, 1.40, 0.0, 0.002, 0.0, 0.0]
+            ub = [1.10 * a0, 2.00, 50.0 * A0, 0.25 * d_nn, 3.0, 0.9 / d_nn]
+        else:
+            p0 = [a0, A0, s_init, 0.2, 0.0]
+            lb = [0.90 * a0, 0.0, 0.002, 0.0, 0.0]
+            ub = [1.10 * a0, 50.0 * A0, 0.25 * d_nn, 3.0, 0.9 / d_nn]
+        try:
+            sol = least_squares(resid, p0, bounds=(lb, ub), x_scale='jac',
+                                max_nfev=4000)
+        except Exception:
+            continue
+        if best is None or sol.cost < best.cost:
+            best = sol
+    if best is None or not best.success:
+        return None
+    dof = max(1, len(yy) - len(best.x))
+    chi2 = 2.0 * float(best.cost) / dof
+    try:
+        J = best.jac
+        cov = np.linalg.inv(J.T @ J) * chi2
+        err = np.sqrt(np.maximum(np.diag(cov), 0.0))
+    except np.linalg.LinAlgError:
+        err = np.full(len(best.x), np.nan)
+    out = {
+        'structure': st,
+        'a': float(best.x[0]),
+        'a_err': float(err[0]),
+        'profile_reduced_chi2': float(chi2),
+        'profile_fit_range': [float(lo), float(hi)],
+        'profile_n_bins': int(len(yy)),
+    }
+    if hcp:
+        gam = float(best.x[1])
+        out['c_over_a'] = gam
+        out['c'] = out['a'] * gam
+        out['c_err'] = float(np.hypot(gam * err[0], out['a'] * err[1]))
+        out['profile_sigma0'] = float(best.x[3])
+    else:
+        out['profile_sigma0'] = float(best.x[2])
+    # A fit pinned to a bound has not found a minimum inside the physical range.
+    if hcp and (abs(gam - 1.40) < 1e-3 or abs(gam - 2.00) < 1e-3):
+        out['at_bound'] = True
+    if abs(out['a'] - 0.90 * a0) < 1e-6 * a0 or abs(out['a'] - 1.10 * a0) < 1e-6 * a0:
+        out['at_bound'] = True
+    if verbose:
+        if hcp:
+            print("  Profile fit (HCP): a = {:.4f} +/- {:.4f} A, c = {:.4f} +/- {:.4f} A, "
+                  "c/a = {:.4f}, reduced chi2 = {:.2f}".format(
+                      out['a'], out['a_err'], out['c'], out['c_err'], gam, chi2))
+        else:
+            print("  Profile fit ({}): a = {:.4f} +/- {:.4f} A, reduced chi2 = {:.2f}".format(
+                st, out['a'], out['a_err'], chi2))
+    return out
+
+
+def _apply_hcp_profile(lattice, rdf_diag, d_nn, verbose=False, positions=None, cell=None):
+    """Replace the shell-rule a and c of an HCP result by the profile fit.
+
+    The first-shell distance mixes the in-plane (a) and out-of-plane
+    (sqrt(a^2/3 + c^2/4)) neighbours, and the two-atom c-axis shell is rarely
+    resolved at finite temperature, where the shell rule can pick up the
+    sqrt(a^2 + c^2) shell instead. The previous values are kept for reference.
+    """
+    if positions is not None:
+        m = measure_hcp_cell(positions, cell=cell, d_nn=d_nn, verbose=verbose)
+        if m is None:
+            # Too few HCP atoms with a full neighbour shell: c cannot be measured.
+            a = lattice.get('a')
+            if a:
+                lattice['c_shell_rule'] = lattice.get('c')
+                lattice['c_shell_rule_source'] = lattice.get('c_source')
+                lattice['c'] = float(HCP_IDEAL_C_OVER_A * a)
+                lattice['c_over_a'] = float(HCP_IDEAL_C_OVER_A)
+                lattice['c_source'] = 'assumed_ideal'
+                lattice['note'] = ('c/a NOT measured: too few HCP atoms with a complete first '
+                                   'shell; ideal sqrt(8/3) assumed')
+                lattice['volume'] = float(a * a * lattice['c'] * math.sin(math.radians(120.0)))
+                if verbose:
+                    print("  " + lattice['note'])
+            return lattice
+        lattice['a_first_shell'] = lattice.get('a')
+        lattice['c_shell_rule'] = lattice.get('c')
+        lattice['c_shell_rule_source'] = lattice.get('c_source')
+        lattice.pop('note', None)
+        lattice.update(m)
+        a, c = m['a'], m['c']
+        lattice.update({'b': a, 'c_over_a': c / a,
+                        'volume': float(a * a * c * math.sin(math.radians(120.0)))})
+        return lattice
+    fit = refine_cell_from_rdf_profile(rdf_diag, 'HCP', d_nn, verbose=verbose)
+    if fit is None or fit.get('at_bound'):
+        return lattice
+    lattice['a_first_shell'] = lattice.get('a')
+    lattice['c_shell_rule'] = lattice.get('c')
+    lattice['c_shell_rule_source'] = lattice.get('c_source')
+    a, c = fit['a'], fit['c']
+    lattice.update({
+        'a': a, 'b': a, 'c': c,
+        'c_over_a': c / a,
+        'c_source': 'rdf_profile_fit',
+        'a_err': fit['a_err'], 'c_err': fit['c_err'],
+        'profile_reduced_chi2': fit['profile_reduced_chi2'],
+        'volume': float(a * a * c * math.sin(math.radians(120.0))),
+    })
+    lattice.pop('note', None)
+    return lattice
+
+
 def extract_lattice_auto(positions, dominant_structure=None, cell=None,
                          periodic=None, sample_size=2000, bin_width=0.01, k=6,
-                         verbose=True, random_seed=0):
+                         verbose=True, random_seed=0, use_profile_fit=True):
     positions = np.asarray(positions, dtype=float)
     if positions.ndim != 2 or positions.shape[1] != 3:
         raise ValueError("positions must be Nx3 array")
@@ -1215,6 +1625,9 @@ def extract_lattice_auto(positions, dominant_structure=None, cell=None,
             'c_over_a': (float(c_val / a_conv) if c_val else None),
             'c_source': c_source,
         }
+        if use_profile_fit:
+            _apply_hcp_profile(result, rdf_diag, d_nn, verbose=verbose, positions=positions,
+                               cell=cell if use_periodic else None)
     elif a_conv:
         result = {
             'a': a_conv, 'b': a_conv, 'c': a_conv,
@@ -1428,8 +1841,11 @@ def calculate_lattice_from_cluster(positions, structure_type, params=None,
             lattice_info['note'] = ('c/a NOT measured: the c-axis shell '
                                     '(multiplicity 2) was not resolved in the '
                                     'RDF; ideal sqrt(8/3) assumed')
-            if verbose:
-                print("    NOTE: c/a was not measured; ideal 1.633 assumed.")
+        if getattr(params, 'use_profile_fit', True):
+            _apply_hcp_profile(lattice_info, _rdf, d_nn, verbose=verbose, positions=positions,
+                               cell=cell)
+        if verbose and lattice_info.get('c_source') == 'assumed_ideal':
+            print("    NOTE: c/a was not measured; ideal 1.633 assumed.")
 
     else:
         lattice_info = dict(common)
@@ -1579,6 +1995,98 @@ def _classify_without_ptm(positions, verbose=False, random_seed=0,
     return structure, cn_mode, shells
 
 
+def _cubic_metric_reliability(structure, lattice, reliability):
+    """Vector statistics needs one crystal orientation. For a phase made of several
+    orientations (variants, grains) it can return a non-cubic cell for a cubic
+    structure; such a result is then marked 'low' instead of being trusted."""
+    st = (structure or '').upper()
+    if st not in ('SC', 'BCC', 'FCC') or not lattice or 'a' not in lattice:
+        return reliability
+    a, b, c = lattice.get('a'), lattice.get('b', lattice.get('a')), lattice.get('c', lattice.get('a'))
+    angles = [lattice.get(k, 90.0) for k in ('alpha', 'beta', 'gamma')]
+    spread = (max(a, b, c) - min(a, b, c)) / max(min(a, b, c), 1e-9)
+    if spread > 0.01 or max(abs(x - 90.0) for x in angles) > 2.0:
+        lattice['note'] = ('cell not cubic ({:.1f} % spread of a, b, c): the phase probably '
+                           'contains several orientations; not used').format(100 * spread)
+        return 'low'
+    return reliability
+
+
+def profile_fit_method(positions, structure, cell=None, params=None, verbose=False,
+                       random_seed=0):
+    """Method 4: refine the conventional cell of `structure` against the full
+    pair-distance histogram (see refine_cell_from_rdf_profile)."""
+    st = (structure or '').upper()
+    if st not in PROFILE_STRUCTURES:
+        return None
+    rng = np.random.RandomState(int(random_seed))
+    sample = int(getattr(params, 'ls_sample_size', 2000) or 2000)
+    periodic = _is_valid_cell(cell)
+    shells, _rdf0 = compute_rdf_shells(positions, sample_size=max(2000, sample),
+                                       bin_width=0.01, rng=rng, verbose=False,
+                                       cell=cell if periodic else None)
+    if not shells:
+        return None
+    d_nn = float(shells[0])
+    if verbose:
+        print("\n[Method 4] Full-profile refinement of the pair-distance histogram...")
+    diag, info = complete_shell_histogram(positions, st, cell=cell if periodic else None,
+                                          d_nn=d_nn, sample_size=max(2000, sample),
+                                          random_seed=random_seed)
+    if diag is None:
+        if verbose:
+            print("  Only {} of {} sampled atoms have a complete first shell; no Method 4 "
+                  "result (regions too small or too thin).".format(info['n_complete'],
+                                                                  info['n_sampled']))
+        return None
+    if st == 'HCP':
+        m = measure_hcp_cell(positions, cell=cell if periodic else None, d_nn=d_nn,
+                             verbose=verbose, random_seed=random_seed)
+        if m is None:
+            return None
+        fit = {'a': m['a'], 'c': m['c'], 'a_err': m['a_err'], 'c_err': m['c_err'],
+               'c_over_a': m['c'] / m['a'],
+               'profile_reduced_chi2': m.get('profile_reduced_chi2', float('nan')),
+               'profile_fit_range': [0.8 * d_nn, 2.08 * d_nn]}
+    else:
+        fit = refine_cell_from_rdf_profile(diag, st, d_nn, verbose=verbose)
+    if fit is None or fit.get('at_bound'):
+        if verbose:
+            print("  Profile fit did not converge inside the physical bounds; "
+                  "no Method 4 result.")
+        return None
+    a = fit['a']
+    if st == 'HCP':
+        c = fit['c']
+        lattice = {'a': a, 'b': a, 'c': c, 'alpha': 90.0, 'beta': 90.0, 'gamma': 120.0,
+                   'c_over_a': fit['c_over_a'], 'c_source': m['c_source'],
+                   'c_err': fit['c_err'], 'cell_type': 'conventional_hexagonal',
+                   'volume': float(a * a * c * math.sin(math.radians(120.0)))}
+        lattice.update({k: v for k, v in m.items()
+                        if k not in ('a', 'c', 'a_err', 'c_err', 'c_source')})
+    else:
+        lattice = {'a': a, 'b': a, 'c': a, 'alpha': 90.0, 'beta': 90.0, 'gamma': 90.0,
+                   'cell_type': 'conventional_cubic', 'volume': float(a ** 3)}
+    lattice.update({
+        'structure': st,
+        'method': 'rdf_profile_fit',
+        'a_err': fit['a_err'],
+        'profile_reduced_chi2': fit['profile_reduced_chi2'],
+        'profile_fit_range': fit['profile_fit_range'],
+        'd_nn': d_nn,
+        'periodic': bool(periodic),
+        'complete_shell_centres': info['n_complete'],
+        'first_shell_completeness': info['first_shell_completeness'],
+    })
+    rel_err = fit['a_err'] / a if a > 0 else 1.0
+    reliability = ('high' if (fit['profile_reduced_chi2'] < 5.0 and rel_err < 2e-3
+                              and info['n_complete'] >= 3 * PROFILE_MIN_COMPLETE_CENTRES
+                              and lattice.get('c_source', 'rdf_profile_fit') != 'first_shell_geometry')
+                   else 'medium')
+    return {'structure': st, 'lattice': lattice, 'method': 'rdf_profile_fit',
+            'reliability': reliability}
+
+
 def analyze_structure_robust(filepath, params):
 
     verbose = params.verbose
@@ -1675,7 +2183,8 @@ def analyze_structure_robust(filepath, params):
                             'structure': dominant_structure,
                             'lattice': advanced_result,
                             'method': 'vector_stats_pbc',
-                            'reliability': 'high'
+                            'reliability': _cubic_metric_reliability(
+                                dominant_structure, advanced_result, 'high')
                         })
                         if vec_stats_data and 'all_vector_lengths' in vec_stats_data:
                             vector_lengths_data = vec_stats_data['all_vector_lengths']
@@ -1689,7 +2198,8 @@ def analyze_structure_robust(filepath, params):
                         bin_width=params.ls_bin_width,
                         k=params.ls_k_neighbors,
                         verbose=verbose,
-                        random_seed=params.vector_stats_random_seed
+                        random_seed=params.vector_stats_random_seed,
+                        use_profile_fit=getattr(params, 'use_profile_fit', True)
                     )
                     if ls_result:
                         all_results.append({
@@ -1700,6 +2210,14 @@ def analyze_structure_robust(filepath, params):
                         })
                         if ls_diagnostics and 'nn_array' in ls_diagnostics:
                             pairwise_distances_data = ls_diagnostics['nn_array']
+
+                    if getattr(params, 'use_profile_fit', True):
+                        pf = profile_fit_method(positions, dominant_structure, cell=cell,
+                                                params=params, verbose=verbose,
+                                                random_seed=params.vector_stats_random_seed)
+                        if pf:
+                            pf['lattice'].update(supercell)
+                            all_results.append(pf)
 
                     _plot_comparison_if_requested(params, vector_lengths_data,
                                                   pairwise_distances_data)
@@ -1761,7 +2279,8 @@ def analyze_structure_robust(filepath, params):
                             'structure': dominant_structure,
                             'lattice': vec_stats_result,
                             'method': 'vector_statistics',
-                            'reliability': reliability
+                            'reliability': _cubic_metric_reliability(
+                                dominant_structure, vec_stats_result, reliability)
                         }
                         all_results.append(result2)
                         if vec_stats_data and 'all_vector_lengths' in vec_stats_data:
@@ -1776,7 +2295,8 @@ def analyze_structure_robust(filepath, params):
                         bin_width=params.ls_bin_width,
                         k=params.ls_k_neighbors,
                         verbose=verbose,
-                        random_seed=params.vector_stats_random_seed
+                        random_seed=params.vector_stats_random_seed,
+                        use_profile_fit=getattr(params, 'use_profile_fit', True)
                     )
 
                     if ls_result:
@@ -1789,6 +2309,13 @@ def analyze_structure_robust(filepath, params):
                         all_results.append(result3)
                         if ls_diagnostics and 'nn_array' in ls_diagnostics:
                             pairwise_distances_data = ls_diagnostics['nn_array']
+
+                    if getattr(params, 'use_profile_fit', True):
+                        pf = profile_fit_method(positions, dominant_structure, cell=None,
+                                                params=params, verbose=verbose,
+                                                random_seed=params.vector_stats_random_seed)
+                        if pf:
+                            all_results.append(pf)
 
                     _plot_comparison_if_requested(params, vector_lengths_data,
                                                   pairwise_distances_data)
@@ -1851,6 +2378,15 @@ def analyze_structure_robust(filepath, params):
                 'reliability': 'low'
             }
             all_results.append(result)
+
+            if getattr(params, 'use_profile_fit', True):
+                pf = profile_fit_method(positions, guessed_structure, cell=cell,
+                                        params=params, verbose=verbose,
+                                        random_seed=params.vector_stats_random_seed)
+                if pf:
+                    # PTM was not available, so the structure itself is less certain.
+                    pf['reliability'] = 'medium' if pf['reliability'] == 'high' else 'low'
+                    all_results.append(pf)
 
     return all_results if all_results else None
 
@@ -2051,7 +2587,10 @@ def main():
             f.write(f"{'='*80}\n\n")
 
             reliability_order = {'high': 3, 'medium': 2, 'low': 1}
-            best_result = max(results, key=lambda x: reliability_order.get(x['reliability'], 0))
+            # Among equally reliable results prefer the full-profile refinement,
+            # which uses every shell rather than the first one.
+            best_result = max(results, key=lambda x: (reliability_order.get(x['reliability'], 0),
+                                                      x.get('method') == 'rdf_profile_fit'))
 
             f.write(f"Recommended result (from {best_result['method']}, reliability: {best_result['reliability']}):\n")
             lattice = best_result['lattice']
